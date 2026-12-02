@@ -10,10 +10,186 @@ const port = 8000
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: process.env.CLIENT_URL ,
     credentials: true,
   })
 );
+// STRIPE WEBHOOK - MUST COME FIRST
+// =================================
+
+app.post(
+  "/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const signature = req.headers["stripe-signature"];
+
+    let event;
+
+    // 1. Verify Stripe's webhook signature
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET
+      );
+    } catch (error) {
+      console.error("Webhook signature verification failed:", error.message);
+
+      return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+
+    try {
+      // 2. Handle successful checkout events
+      if (
+        event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded"
+      ) {
+        const checkoutSession = event.data.object;
+
+        // Only process genuinely paid sessions
+        if (checkoutSession.payment_status !== "paid") {
+          return res.status(200).json({
+            received: true,
+            message: "Payment is not completed yet.",
+          });
+        }
+
+        // 3. Get appointment information from Stripe metadata
+        const appointmentId = checkoutSession.metadata?.appointmentId;
+        const customerId = checkoutSession.metadata?.customerId;
+
+        if (!appointmentId || !ObjectId.isValid(appointmentId)) {
+          console.error("Invalid appointment ID in Stripe metadata.");
+
+          return res.status(400).json({
+            message: "Invalid appointment reference.",
+          });
+        }
+
+        if (!customerId) {
+          return res.status(400).json({
+            message: "Customer ID is missing from Stripe metadata.",
+          });
+        }
+
+        // 4. Find the appointment
+        const appointment = await appointmentsCollection.findOne({
+          _id: new ObjectId(appointmentId),
+        });
+
+        if (!appointment) {
+          return res.status(404).json({
+            message: "Appointment not found.",
+          });
+        }
+
+        // 5. Verify that the Stripe session belongs to this appointment's customer
+        if (String(appointment.customerId) !== String(customerId)) {
+          console.error("Customer ID does not match appointment.");
+
+          return res.status(400).json({
+            message: "Customer verification failed.",
+          });
+        }
+
+        // 6. Prevent duplicate transaction records
+        const existingTransaction = await transactionsCollection.findOne({
+          stripeSessionId: checkoutSession.id,
+        });
+
+        if (existingTransaction) {
+          // Make sure the appointment is marked paid as well
+          await appointmentsCollection.updateOne(
+            { _id: appointment._id },
+            { $set: { paymentStatus: "paid" } }
+          );
+
+          return res.status(200).json({
+            received: true,
+            message: "Transaction already recorded.",
+          });
+        }
+
+        // 7. Find service information
+        let service = null;
+
+        if (
+          appointment.serviceId &&
+          ObjectId.isValid(String(appointment.serviceId))
+        ) {
+          service = await servicesCollection.findOne({
+            _id: new ObjectId(String(appointment.serviceId)),
+          });
+        }
+
+        const serviceName =
+          appointment.serviceName ||
+          service?.serviceName ||
+          "Salon Appointment";
+
+        // 8. Create transaction document
+        const transaction = {
+          appointmentId: String(appointment._id),
+          customerId: String(appointment.customerId),
+          customerName: appointment.customerName || "",
+          serviceName,
+          appointmentDate: appointment.appointmentDate,
+          amount: (checkoutSession.amount_total || 0) / 100,
+          currency: checkoutSession.currency || "usd",
+          stripeSessionId: checkoutSession.id,
+          stripeEventId: event.id,
+          status: "paid",
+          createdAt: new Date(),
+        };
+
+        // 9. Save transaction in MongoDB
+        const transactionResult = await transactionsCollection.insertOne(
+          transaction
+        );
+
+        // 10. Update appointment payment status
+        try {
+          const updateResult = await appointmentsCollection.updateOne(
+            { _id: appointment._id },
+            {
+              $set: {
+                paymentStatus: "paid",
+              },
+            }
+          );
+
+          if (updateResult.matchedCount === 0) {
+            throw new Error("Appointment payment status could not be updated.");
+          }
+        } catch (updateError) {
+          // Roll back the transaction record so Stripe can retry the webhook
+          await transactionsCollection.deleteOne({
+            _id: transactionResult.insertedId,
+          });
+
+          throw updateError;
+        }
+
+        console.log("Payment verified successfully!");
+        console.log("Transaction saved:", transactionResult.insertedId);
+      }
+
+      // 11. Tell Stripe the event was received successfully
+      return res.status(200).json({
+        received: true,
+      });
+    } catch (error) {
+      console.error("Webhook processing error:", error);
+
+      // A non-2xx response allows Stripe to retry the event
+      return res.status(500).json({
+        message: "Webhook processing failed.",
+      });
+    }
+  }
+);
+
+
 app.use(express.json());
 
 const client = new MongoClient(process.env.MONGODB_URI);
@@ -31,7 +207,7 @@ export async function connectToMongoDB() {
 const database = client.db("SalonBook");
 const servicesCollection = database.collection("services");
 const usersCollection = database.collection("user");
-const paymentsCollection = database.collection("payments");
+const transactionsCollection = database.collection("transactions");
 const appointmentsCollection = database.collection("appointments");
 
 const AUTH_URL = process.env.BETTER_AUTH_URL;
@@ -563,13 +739,13 @@ app.patch("/admin/users/:id/block", requireAdmin, async (req, res) => {
 // API to read paid/payment records in Admin Transactions
 app.get("/admin/transactions", requireAdmin, async (req, res) => {
   try {
-    const fromPayments = await paymentsCollection
+    const fromTransactions = await transactionsCollection
       .find({})
       .sort({ createdAt: -1 })
       .toArray();
 
-    if (fromPayments.length > 0) {
-      return res.json({ transactions: fromPayments });
+    if (fromTransactions.length > 0) {
+      return res.json({ transactions: fromTransactions });
     }
 
     const paidAppointments = await appointmentsCollection
@@ -825,7 +1001,8 @@ app.post( "/customer/appointments/:id/create-checkout-session",
       }
 
       const serviceName =
-        serviceDoc?.name || appointment.serviceName || "Salon Appointment";
+        serviceDoc?.name ||
+         appointment.serviceName || "Salon Appointment";
       const priceDollars = Number(
         serviceDoc?.price ?? appointment.servicePrice ?? 0
       );
@@ -838,17 +1015,16 @@ app.post( "/customer/appointments/:id/create-checkout-session",
 
       const checkoutSession = await stripe.checkout.sessions.create({
         mode: "payment",
-        payment_method_types: ["card"],
-        customer_email: req.authUser.email || appointment.customerEmail,
+    
         line_items: [
           {
             price_data: {
               currency: "usd",
+              unit_amount : Math.round(priceDollars * 100),
               product_data: {
                 name: serviceName,
                 description: `Date: ${appointment.appointmentDate} at ${appointment.timeSlot}`,
               },
-              unit_amount: Math.round(priceDollars * 100),
             },
             quantity: 1,
           },
@@ -859,150 +1035,22 @@ app.post( "/customer/appointments/:id/create-checkout-session",
           customerEmail: req.authUser.email || "",
           serviceName,
         },
-        success_url: `${clientUrl}/dashboard/customer/appointments?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${clientUrl}/dashboard/customer/appointments?payment=cancelled`,
+       success_url: `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+
+cancel_url: `${process.env.CLIENT_URL}/payment/cancel`,
       });
 
       res.json({ url: checkoutSession.url });
     } catch (err) {
       console.error("Create checkout session error:", err);
-      res.status(500).json({ message: "Failed to create checkout session." });
+      res.status(500).json({
+    message: err?.message || "Failed to create checkout session.",
+  });
     }
   }
 );
 
-app.post("/customer/appointments/confirm-checkout", requireAuth, async (req, res) => {
-    try {
-      const { sessionId } = req.body;
-      if (!sessionId) {
-        return res.status(400).json({ message: "Missing Stripe sessionId." });
-      }
 
-      const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId);
-
-      if (checkoutSession.payment_status !== "paid") {
-        return res
-          .status(400)
-          .json({ message: "Payment has not been completed." });
-      }
-
-      const appointmentId = checkoutSession.metadata?.appointmentId;
-      if (!appointmentId || !ObjectId.isValid(appointmentId)) {
-        return res
-          .status(400)
-          .json({ message: "Invalid appointment ID in session." });
-      }
-
-      const appointment = await appointmentsCollection.findOne({
-        _id: new ObjectId(appointmentId),
-      });
-
-      if (!appointment || !isAppointmentOwnedByUser(appointment, req.authUser)) {
-        return res.status(403).json({ message: "Unauthorized access." });
-      }
-
-      const updated = await appointmentsCollection.findOneAndUpdate(
-        { _id: new ObjectId(appointmentId) },
-        {
-          $set: {
-            paymentStatus: "paid",
-            stripeSessionId: checkoutSession.id,
-            paidAt: new Date(),
-            updatedAt: new Date(),
-          },
-        },
-        { returnDocument: "after" }
-      );
-
-      const existingPayment = await paymentsCollection.findOne({
-        checkoutSessionId: checkoutSession.id,
-      });
-
-      if (!existingPayment) {
-        await paymentsCollection.insertOne({
-          transactionId: checkoutSession.payment_intent || checkoutSession.id,
-          checkoutSessionId: checkoutSession.id,
-          appointmentId: new ObjectId(appointmentId),
-          customerId: String(req.authUser.id),
-          customerEmail:
-            req.authUser.email || checkoutSession.customer_email || "",
-          serviceName:
-            checkoutSession.metadata?.serviceName ||
-            updated?.serviceName ||
-            "Salon Service",
-          amount: (checkoutSession.amount_total || 0) / 100,
-          currency: checkoutSession.currency || "usd",
-          status: "paid",
-          createdAt: new Date(),
-        });
-      }
-
-      res.json({
-        message: "Payment verified and appointment marked as paid.",
-        appointment: updated,
-      });
-    } catch (err) {
-      console.error("Confirm checkout error:", err);
-      res.status(500).json({ message: "Failed to verify payment." });
-    }
-  }
-);
-
-// API to pay for appointments
-app.post("/customer/appointments/:id/pay", requireAuth, async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).json({ message: "Invalid appointment ID." });
-    }
-
-    const appointment = await appointmentsCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!appointment) {
-      return res.status(404).json({ message: "Appointment not found." });
-    }
-
-    if (!isAppointmentOwnedByUser(appointment, req.authUser)) {
-      return res
-        .status(403)
-        .json({ message: "You can only pay for your own appointments." });
-    }
-
-    if (appointment.status !== "confirmed") {
-      return res.status(400).json({
-        message: "Payment is only allowed for confirmed appointments.",
-      });
-    }
-
-    if (appointment.paymentStatus === "paid") {
-      return res
-        .status(400)
-        .json({ message: "This appointment is already paid." });
-    }
-
-    const updated = await appointmentsCollection.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      {
-        $set: {
-          paymentStatus: "paid",
-          paidAt: new Date(),
-          updatedAt: new Date(),
-        },
-      },
-      { returnDocument: "after" }
-    );
-
-    res.json({
-      message: "Payment completed successfully.",
-      appointment: updated,
-    });
-  } catch (err) {
-    console.error("POST /customer/appointments/:id/pay error:", err);
-    res.status(500).json({ message: "Failed to process payment." });
-  }
-});
 
 app.get("/", (req, res) => {
   res.send("Hello World!");
