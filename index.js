@@ -17,10 +17,7 @@ app.use(
 // STRIPE WEBHOOK - MUST COME FIRST
 // =================================
 
-app.post(
-  "/webhook",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
+app.post( "/webhook",express.raw({ type: "application/json" }),  async (req, res) => {
     const signature = req.headers["stripe-signature"];
 
     let event;
