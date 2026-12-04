@@ -3,6 +3,7 @@ import { MongoClient, ObjectId } from 'mongodb';
 import 'dotenv/config'
 import cors from 'cors'
 import Stripe from "stripe";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const app = express()
@@ -18,6 +19,7 @@ app.use(
 // =================================
 
 app.post( "/webhook",express.raw({ type: "application/json" }),  async (req, res) => {
+
     const signature = req.headers["stripe-signature"];
 
     let event;
@@ -79,7 +81,7 @@ app.post( "/webhook",express.raw({ type: "application/json" }),  async (req, res
             message: "Appointment not found.",
           });
         }
-
+  
         // 5. Verify that the Stripe session belongs to this appointment's customer
         if (String(appointment.customerId) !== String(customerId)) {
           console.error("Customer ID does not match appointment.");
@@ -166,9 +168,6 @@ app.post( "/webhook",express.raw({ type: "application/json" }),  async (req, res
 
           throw updateError;
         }
-
-        console.log("Payment verified successfully!");
-        console.log("Transaction saved:", transactionResult.insertedId);
       }
 
       // 11. Tell Stripe the event was received successfully
@@ -207,35 +206,39 @@ const usersCollection = database.collection("user");
 const transactionsCollection = database.collection("transactions");
 const appointmentsCollection = database.collection("appointments");
 
-const AUTH_URL = process.env.BETTER_AUTH_URL;
+const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL;
+
 
 // Backend Session Helper function
-async function getBetterAuthSession(req) {
-  try {
-    const cookieHeader = req.headers.cookie;
-    if (!cookieHeader) return null;
+const JWKS = createRemoteJWKSet(new URL(`${BETTER_AUTH_URL}/api/auth/jwks`));
 
-    const res = await fetch(`${AUTH_URL}/api/auth/get-session`, {
-      method: "GET",
-      headers: {
-        cookie: cookieHeader,
-      },
+async function verifyJwtAndLoadUser(req) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    if (!authHeader.startsWith("Bearer ")) {
+      return null;
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      return null;
+    }
+
+    // Verify signature, expiration, and issuer/audience against Better Auth's JWKS
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: BETTER_AUTH_URL,
+      audience: BETTER_AUTH_URL,
     });
 
-    if (!res.ok) return null;
-
-    const data = await res.json();
-    if (!data?.user) return null;
-
-    // Fetch latest role & isBlocked status from MongoDB user collection
-    const email = data.user.email?.toLowerCase();
-    const id = data.user.id;
+    const userId = payload.sub || payload.id;
+    const email =
+      typeof payload.email === "string" ? payload.email.toLowerCase() : null;
 
     const query = [];
-    if (id) {
-      query.push({ id: String(id) });
-      if (ObjectId.isValid(String(id))) {
-        query.push({ _id: new ObjectId(String(id)) });
+    if (userId) {
+      query.push({ id: String(userId) });
+      if (ObjectId.isValid(String(userId))) {
+        query.push({ _id: new ObjectId(String(userId)) });
       }
     }
     if (email) {
@@ -246,47 +249,51 @@ async function getBetterAuthSession(req) {
       ? await usersCollection.findOne({ $or: query })
       : null;
 
+    if (!dbUser && !userId && !email) {
+      return null;
+    }
+
     return {
-      session: data.session,
-      user: {
-        ...data.user,
-        ...(dbUser || {}),
-        id: dbUser?.id || String(dbUser?._id || data.user.id),
-        role: dbUser?.role || data.user.role || "customer",
-        isBlocked: Boolean(dbUser?.isBlocked ?? data.user.isBlocked ?? false),
-      },
+      ...payload,
+      ...(dbUser || {}),
+      id: dbUser?.id || String(dbUser?._id || userId),
+      email: dbUser?.email || email || "",
+      name: dbUser?.name || payload.name || "",
+      role: dbUser?.role || payload.role || "customer",
+      isBlocked: Boolean(dbUser?.isBlocked ?? payload.isBlocked ?? false),
     };
   } catch (err) {
-    console.error("getBetterAuthSession error:", err);
+    console.error("JWT verification error:", err?.message || err);
     return null;
   }
 }
 
-// Middleware to get the authenticated user straight from authData.user
+// Single shared auth check for any signed-in user (customer or admin)
 async function requireAuth(req, res, next) {
-  const authData = await getBetterAuthSession(req);
-  if (!authData?.user) {
-    return res.status(401).json({ message: "Unauthorized. Please sign in." });
+  const user = await verifyJwtAndLoadUser(req);
+  if (!user) {
+    return res.status(401).json({ message: "Unauthorized. Invalid or missing token." });
   }
-  if (authData.user.isBlocked) {
+  if (user.isBlocked) {
     return res.status(403).json({ message: "Your account has been blocked." });
   }
-  req.authUser = authData.user;
+  req.authUser = user;
   next();
 }
 
+// Role check on top of authentication for admin-only routes
 async function requireAdmin(req, res, next) {
-  const authData = await getBetterAuthSession(req);
-  if (!authData?.user) {
-    return res.status(401).json({ message: "Unauthorized. Please sign in." });
+  const user = await verifyJwtAndLoadUser(req);
+  if (!user) {
+    return res.status(401).json({ message: "Unauthorized. Invalid or missing token." });
   }
-  if (authData.user.isBlocked) {
+  if (user.isBlocked) {
     return res.status(403).json({ message: "Your account has been blocked." });
   }
-  if (authData.user.role !== "admin") {
+  if (user.role !== "admin") {
     return res.status(403).json({ message: "Forbidden. Admin access only." });
   }
-  req.authUser = authData.user;
+  req.authUser = user;
   next();
 }
 
@@ -307,7 +314,7 @@ app.get("/services", async (req, res) => {
 });
 
 // GET /services/:id -> Single Service Details
-app.get("/services/:id", async (req, res) => {
+app.get("/services/:id", requireAuth,async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -329,7 +336,7 @@ app.get("/services/:id", async (req, res) => {
 });
 
 // POST appointments from /service/:id
-app.post("/appointments", async (req, res) => {
+app.post("/appointments",requireAuth, async (req, res) => {
   try {
     const { serviceId, customerId, date, time, notes } = req.body;
 
@@ -1008,8 +1015,6 @@ app.post( "/customer/appointments/:id/create-checkout-session",
         return res.status(400).json({ message: "Invalid service price." });
       }
 
-      const clientUrl = process.env.CLIENT_URL ;
-
       const checkoutSession = await stripe.checkout.sessions.create({
         mode: "payment",
     
@@ -1036,7 +1041,6 @@ app.post( "/customer/appointments/:id/create-checkout-session",
 
 cancel_url: `${process.env.CLIENT_URL}/payment/cancel`,
       });
-
       res.json({ url: checkoutSession.url });
     } catch (err) {
       console.error("Create checkout session error:", err);
