@@ -190,21 +190,39 @@ app.use(express.json());
 
 const client = new MongoClient(process.env.MONGODB_URI);
 
-export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
-  }
-}
-
 const database = client.db("SalonBook");
 const servicesCollection = database.collection("services");
 const usersCollection = database.collection("user");
 const transactionsCollection = database.collection("transactions");
 const appointmentsCollection = database.collection("appointments");
+
+let mongoConnectionPromise = null;
+
+export async function connectToMongoDB() {
+  if (!mongoConnectionPromise) {
+    mongoConnectionPromise = client
+      .connect()
+      .then(() => {
+        console.log("You successfully connected to MongoDB!");
+        return client;
+      })
+      .catch((err) => {
+        mongoConnectionPromise = null;
+        console.error("MongoDB connection error:", err);
+        throw err;
+      });
+  }
+  return mongoConnectionPromise;
+}
+
+app.use(async (req, res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (err) {
+    res.status(500).json({ message: "Database connection failed." });
+  }
+});
 
 const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL;
 
@@ -1057,7 +1075,11 @@ app.get("/", (req, res) => {
   res.send("Hello World!");
 });
 
-app.listen(port, () => {
-  console.log(`Example app listening on port ${port}`);
-  connectToMongoDB();
-});
+if (!process.env.VERCEL) {
+  app.listen(port, () => {
+    console.log(`Example app listening on port ${port}`);
+    connectToMongoDB();
+  });
+}
+
+export default app;
